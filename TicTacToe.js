@@ -482,7 +482,15 @@
             turn: () => state.game.winner ? null : state.game.currentPlayer,
             status: turnStatusText,
             resetFreely: () => !!state.game.winner || state.game.board.every(r => r.every(c => c === 0)),
-            reset: () => { state.game.reset(); syncState(); },
+            // Writes a fresh board but keeps showing the current one: it clears when the write comes back, so
+            // a reset that is lost leaves nothing unsaved on this board.
+            reset: () => {
+                const saved = state.game.getState();
+                state.game.reset();
+                const fresh = state.game.getState();
+                state.game.loadState(saved);
+                syncState(fresh);
+            },
             getState: () => state.game.getState(),
             ai: { levels: ['easy', 'medium', 'hard'], play: playAI },
             position: [0, 0.55, 0],
@@ -1072,7 +1080,8 @@
             const contains = new Set();
             const base = builtOn ? P.sent.find(w => w.id === builtOn) : null;
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
-            if (isBoardKind(kind) && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
+            if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
             const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
@@ -1159,6 +1168,16 @@
         // --- Rules ---
         // True if the local player may move for `side`. Takes over an abandoned seat; otherwise
         // shows a notice and returns false when someone else holds it.
+        // True if the local player could move for `side` now (their seat, a free seat or no seat),
+        // without taking the seat or showing a notice.
+        function couldMove(side) {
+            const seat = P.seats[side];
+            if (!seat) return true;
+            if (seat.ai) return false;
+            const m = me();
+            return !!m && (String(seat.uid) === m.uid || free(side));
+        }
+
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
@@ -1235,7 +1254,7 @@
             const m = me();
             if (!m) return notice("Could not find your user id");
             const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
-            if (!opts.resetFreely() && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+            if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
                 return notice("Only the seated players can change the AI");
             }
             const aiSide = opts.sides.find(s => isAI(s.id));
@@ -1465,7 +1484,7 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, idleIn, mayMove, notice, update, clickSeat, clickReset, clickAI };
+        const api = { build, stamp, load, idleIn, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,
