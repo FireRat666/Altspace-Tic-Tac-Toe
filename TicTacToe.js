@@ -549,7 +549,7 @@
         if (nextState) {
             if (!panel.mayMove(state.game.currentPlayer)) return;
             console.log("TicTacToe: Locking Input & Sending Move...");
-            state.isSyncing = true; state.syncingSince = Date.now();
+            state.isSyncing = true; state.syncingSince = steadyNow();
             if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
             syncState(stampMove(nextState, state.game.currentPlayer));
         }
@@ -558,7 +558,7 @@
     // True while our last move is on its way. If the space never echoes it back (a dropped write),
     // unlock after a few seconds instead of leaving the board dead until the next move or a reload.
     function syncLocked() {
-        return state.isSyncing && Date.now() - (state.syncingSince || 0) < 4000;
+        return state.isSyncing && steadyNow() - (state.syncingSince || 0) < 4000;
     }
 
     const SOUND_FILES = { x: 2, o: 2, win: 1, draw: 1, reset: 1 }; // name: number of takes
@@ -996,10 +996,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime2) return w.__firerNetTime2;
+        if (w.__firerNetTime3) return w.__firerNetTime3;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-        const clock = { synced: false, source: 'device', base: null, offset: 0 };
-        w.__firerNetTime2 = clock;
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime3 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -1043,18 +1046,28 @@
             console.warn("No internet time: using this device's clock");
             return false;
         };
-        clock.ready = calibrate();
-        let checking = false;
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0, nextTry = 0;
+        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
+        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
         setInterval(async () => {
-            if (!clock.synced || checking) return;
-            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-            if (Math.abs(drift) < 2000) return;
+            if (checking) return;
+            if (clock.synced) {
+                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+                if (Math.abs(drift) < 2000) return;
+            } else if (mono() < nextTry) return;
             checking = true;
-            clock.synced = false; // until it answers again, everything is timed as without internet time
-            try { await calibrate(); } finally { checking = false; }
+            const was = clock.synced;
+            try {
+                if (await calibrate()) failures = 0;
+                else { clock.synced = false; failed(); } // the old answer is dropped only now
+            } finally { checking = false; }
+            if (was || clock.synced) changed();
         }, 60000);
         return clock;
     })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
     const netNow = () => Math.round(NET_TIME.now());
 
     // --- Game panel: turn, seats, Reset and Mute, seat locking, and switching off when far away ---
@@ -1111,7 +1124,7 @@
         const idleAge = () => {
             const d = P.obs.data;
             if (NET_TIME.synced && d && d.lastActionTime > 0 && d.netTime === d.lastActionTime) return Math.max(0, netNow() - d.lastActionTime);
-            return Date.now() - P.obs.seenAt;
+            return steadyNow() - P.obs.seenAt;
         };
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.obs.key) return false;
@@ -1219,7 +1232,7 @@
             // A different write starts a new idle period, even with the same lastActionTime; the same write
             // seen again (an echo, or a reload after a lost write) doesn't.
             const key = id || t;
-            P.obs = { data: data || null, seats: { ...((data && data.seats) || {}) }, key, seenAt: key !== P.obs.key ? Date.now() : P.obs.seenAt };
+            P.obs = { data: data || null, seats: { ...((data && data.seats) || {}) }, key, seenAt: key !== P.obs.key ? steadyNow() : P.obs.seenAt };
             P.data = data || null;
             P.localMoves = []; // the game's board is this state's now
             // Seats: the observed ones, with our seat changes still on their way on top.
@@ -1577,6 +1590,7 @@
 
         // Once the internet time is known (or known to be missing), idle seats are worked out with it: show that.
         NET_TIME.ready.then(() => update());
+        NET_TIME.onChange(() => update()); // also when it is lost or found again later
         const api = { build, stamp, load, idleIn, mayMove, couldMove, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
