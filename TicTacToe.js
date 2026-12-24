@@ -480,6 +480,7 @@
             root: () => state.root,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops before it touches the board again (see renderVisuals)
                 state.root = state.piecesRoot = null;
                 state.slots = [];
                 state.cells = [];
@@ -817,6 +818,7 @@
     // and redraw once more if a new one was requested mid-run.
     let redrawing = null;
     let redrawAgain = false;
+    let drawGen = 0; // counts board deletions: a draw from before one stops (see renderVisuals)
     function updateVisuals() {
         soundForState();
         redrawAgain = true;
@@ -866,10 +868,18 @@
     }
 
     async function renderVisuals() {
+        const gen = drawGen;
+        // A piece made for a board deleted meanwhile is deleted too, and the draw stops there.
+        const made = obj => {
+            if (gen === drawGen) return true;
+            try { if (obj) obj.Destroy(); } catch (e) { }
+            return false;
+        };
         for (let r = 0; r < 3; r++) {
             for (let c = 0; c < 3; c++) {
+                if (gen !== drawGen) return;
                 const cell = state.game.board[r][c];
-                const slot = state.slots[r][c];
+                const slot = state.slots[r] && state.slots[r][c];
                 
                 if (!slot) continue;
 
@@ -886,19 +896,25 @@
                 if (config.useCustomModels) {
                      if (isWinCell) {
                         if (!slot.greenModel) {
-                            slot.greenModel = await createCustomPiece(state.piecesRoot, 'highlight', slot.pos);
+                            const piece = await createCustomPiece(state.piecesRoot, 'highlight', slot.pos);
+                            if (!made(piece)) return;
+                            slot.greenModel = piece;
                         }
                         if (slot.greenModel) slot.greenModel.SetActive(true);
                      } else {
                         if (cell === 1) {
                             if (!slot.redModel) {
-                                slot.redModel = await createCustomPiece(state.piecesRoot, 1, slot.pos);
+                                const piece = await createCustomPiece(state.piecesRoot, 1, slot.pos);
+                                if (!made(piece)) return;
+                                slot.redModel = piece;
                             }
                             if (slot.redModel) slot.redModel.SetActive(true);
                         }
                         if (cell === 2) {
                             if (!slot.yellowModel) {
-                                slot.yellowModel = await createCustomPiece(state.piecesRoot, 2, slot.pos);
+                                const piece = await createCustomPiece(state.piecesRoot, 2, slot.pos);
+                                if (!made(piece)) return;
+                                slot.yellowModel = piece;
                             }
                             if (slot.yellowModel) slot.yellowModel.SetActive(true);
                         }
@@ -907,7 +923,11 @@
                     // Plain shapes: an X for player 1, an O for player 2
                     const kind = cell === 1 ? 'X' : 'O';
                     const key = kind === 'X' ? 'xPiece' : 'oPiece';
-                    if (!slot[key]) slot[key] = await createSymbol(kind, slot.pos, `${r}_${c}`);
+                    if (!slot[key]) {
+                        const piece = await createSymbol(kind, slot.pos, `${r}_${c}`);
+                        if (!made(piece)) return;
+                        slot[key] = piece;
+                    }
                     if (slot.xPiece) slot.xPiece.SetActive(false);
                     if (slot.oPiece) slot.oPiece.SetActive(false);
                     slot.defaultPiece = slot[key];
@@ -1469,7 +1489,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, place: null, bar: null, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, place: null, bar: null, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, seq: 0, edited: null, openResets: new Set(), ours: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1517,11 +1537,26 @@
         const isBoardKind = kind => kind === 'move' || kind === 'aimove' || kind === 'reset' || kind === 'dead';
         const sameSeat = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
         // The sides whose seat in `seats` differs from the observed seats, with their new seat.
-        function seatChanges(seats) {
+        // `edited`: sides the write itself set, kept as changes even where they match the observed seat (a
+        // release of a seat whose claim is still on its way must be seen as that seat empty).
+        function seatChanges(seats, edited) {
             const changes = {};
-            for (const s of opts.sides) if (!sameSeat((seats || {})[s.id], P.obs.seats[s.id])) changes[s.id] = (seats || {})[s.id] || null;
+            for (const s of opts.sides) {
+                const set = (edited || []).some(x => String(x) === String(s.id));
+                if (set || !sameSeat((seats || {})[s.id], P.obs.seats[s.id])) changes[s.id] = (seats || {})[s.id] || null;
+            }
             return changes;
         }
+        // Puts `seats` in place as our seats, noting the sides this changes (see seatChanges).
+        function setSeats(seats) {
+            const changed = opts.sides.filter(s => !sameSeat((seats || {})[s.id], P.seats[s.id])).map(s => s.id);
+            P.edited = [...new Set([...(P.edited || []), ...changed])];
+            P.seats = seats;
+        }
+        // A reset of ours not yet seen, carried by this write (its own, or one it was built on whose timer ran out).
+        const carriesReset = w => w.kind === 'reset' || [...w.contains].some(x => P.openResets.has(x));
+        // A write of ours on its way that changes the board (a move, or a reset it carries).
+        const boardPending = () => P.sent.some(w => isBoardKind(w.kind) || carriesReset(w));
         const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
@@ -1539,7 +1574,11 @@
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
             if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
             if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
-            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats) };
+            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats, P.edited), seq: ++P.seq };
+            P.edited = null;
+            if (kind === 'reset') P.openResets.add(writeId);
+            P.ours.add(writeId);
+            if (P.ours.size > 100) P.ours.delete(P.ours.values().next().value);
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
             entry.timer = setTimeout(() => lost(entry), 5000);
             P.sent.push(entry);
@@ -1559,11 +1598,12 @@
             const k = P.sent.indexOf(entry);
             if (k < 0) return;
             P.sent.splice(k, 1);
-            // A newer write of ours that contains this one decides for both.
+            // A newer write of ours that contains this one decides for both (a reset in it stays pending till then).
             if (P.sent.some(w => w.contains.has(entry.id))) return;
+            for (const x of [entry.id, ...entry.contains]) P.openResets.delete(x);
             for (const kind of entry.kinds) if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
             if (!P.sent.length) restoreObserved();
-            else if (!opts.optimistic || !P.sent.some(w => isBoardKind(w.kind))) showLost();
+            else if (!opts.optimistic || !boardPending()) showLost();
             // else: the board still shows a move of ours on its way; say so once it is back to a saved state
         }
         // Goes back to the last observed state: its seats, its board (opts.onLost), and our write base.
@@ -1587,8 +1627,24 @@
             const id = data && data.writeId;
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
-            for (const w of P.sent) if (!isBoardKind(w.kind) && keeps(w.changes, data && data.seats)) done.add(w.id);
-            const resetDone = P.sent.some(w => done.has(w.id) && w.kind === 'reset');
+            const seats = (data && data.seats) || {};
+            // A seat change is confirmed by the seats alone, unless its write carries a reset not yet seen.
+            for (const w of P.sent) if (!isBoardKind(w.kind) && !carriesReset(w) && keeps(w.changes, seats)) done.add(w.id);
+            // A reset is confirmed only by this write or one built on it.
+            const resetDone = [...done].map(x => P.openResets.delete(x)).some(Boolean);
+            // An older seat change of ours still on its way isn't used once a newer one of ours for that side is
+            // confirmed, nor once someone else has just changed that side (theirs is newer): other sides keep theirs.
+            const newest = {};
+            for (const w of P.sent) if (done.has(w.id)) for (const k of Object.keys(w.changes)) newest[k] = Math.max(newest[k] || 0, w.seq);
+            const theirs = id && P.ours.has(id) ? [] : opts.sides.map(s => String(s.id)).filter(k => !sameSeat(seats[k], P.obs.seats[k]));
+            for (const w of P.sent) {
+                if (done.has(w.id)) continue;
+                const had = Object.keys(w.changes).length;
+                for (const k of Object.keys(w.changes)) {
+                    if ((newest[k] || 0) > w.seq || (theirs.includes(k) && !sameSeat(w.changes[k], seats[k]))) delete w.changes[k];
+                }
+                if (had && !Object.keys(w.changes).length && !isBoardKind(w.kind) && !carriesReset(w)) done.add(w.id); // nothing left of it
+            }
             for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
             P.sent = P.sent.filter(w => !done.has(w.id));
             const t = (data && data.lastActionTime) || 0;
@@ -1602,16 +1658,16 @@
             P.seats = { ...P.obs.seats };
             for (const w of P.sent) Object.assign(P.seats, w.changes);
             P.lastActionTime = t;
-            if (!P.sent.some(w => isBoardKind(w.kind))) showLost();
+            if (!boardPending()) showLost();
             if (resetDone && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
             update();
             checkAI();
         }
         function writeSeats(seats, kind = 'seats') {
-            P.seats = seats;
-            // Built on the observed state, unless a move of ours is still on its way (then on that move, so
+            setSeats(seats);
+            // Built on the observed state, unless a move or reset of ours is still on its way (then on that, so
             // this write carries it rather than undoing it).
-            const base = (P.sent.some(w => isBoardKind(w.kind)) ? P.data : P.obs.data) || opts.getState();
+            const base = (boardPending() ? P.data : P.obs.data) || opts.getState();
             const data = stamp({ ...base, seats }, kind);
             scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
             update();
@@ -1632,7 +1688,7 @@
         // True while our reset is on its way on a board that only clears when it comes back: a move now
         // would be made on the old game.
         function resetPending() {
-            return !opts.optimistic && P.sent.some(w => w.kind === 'reset');
+            return !opts.optimistic && P.sent.some(carriesReset); // (also one carried by a newer write of ours)
         }
         function couldMove(side) {
             if (resetPending()) return false;
@@ -1658,7 +1714,7 @@
                 notice(`${label} was ${present(seat.uid) ? 'idle' : 'empty'} - seat taken`);
                 const seats = { ...P.seats, [side]: { uid: m.uid, name: m.name } };
                 for (const s of opts.sides) if (s.id !== side && seats[s.id] && String(seats[s.id].uid) === m.uid) seats[s.id] = null;
-                P.seats = seats; // the move that follows writes them
+                setSeats(seats); // the move that follows writes them
                 return true;
             }
             notice(`It is ${seat.name}'s turn`);
@@ -1745,9 +1801,10 @@
         function checkAI() {
             if (!opts.ai) return;
             const side = opts.turn();
-            const seat = side !== null && side !== undefined ? P.seats[side] : null;
+            // The AI plays only from a seat the space has (not one of our seat changes still on its way).
+            const seat = side !== null && side !== undefined ? P.obs.seats[side] : null;
             const m = me();
-            if (!seat || !seat.ai || !m || aiDriver() !== m.uid || P.sent.some(w => isBoardKind(w.kind))) { // a board write of ours on its way: wait until it is seen
+            if (!seat || !seat.ai || !sameSeat(P.seats[side], seat) || !m || aiDriver() !== m.uid || boardPending()) { // a board write of ours on its way: wait until it is seen
                 clearTimeout(AI.timer);
                 AI.timer = null;
                 AI.pending = null;
@@ -1761,10 +1818,10 @@
             AI.at = Date.now();
             AI.timer = setTimeout(() => {
                 AI.timer = null;
-                const now = P.seats[side];
-                if (opts.turn() !== side || !now || !now.ai || `${P.obs.key}:${side}:${now.ai}` !== tag) return;
+                const now = P.obs.seats[side];
+                if (opts.turn() !== side || !now || !now.ai || !sameSeat(P.seats[side], now) || `${P.obs.key}:${side}:${now.ai}` !== tag) return;
                 const driver = me();
-                if (!driver || aiDriver() !== driver.uid || P.sent.some(w => isBoardKind(w.kind))) return; // someone else drives the AI now, or a write is on its way
+                if (!driver || aiDriver() !== driver.uid || boardPending()) return; // someone else drives the AI now, or a write is on its way
                 try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
             }, 700 + Math.random() * 600);
         }
@@ -1957,6 +2014,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it
