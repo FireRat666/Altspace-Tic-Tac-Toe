@@ -1121,7 +1121,7 @@
     // What every game in the world shares for this: where the head and hands are, the invisible screen,
     // and the one drag there can be at a time.
     function moveRig() {
-        if (window.__firerMoveRig1) return window.__firerMoveRig1;
+        if (window.__firerMoveRig2) return window.__firerMoveRig2;
         const scene = BS.BanterScene.GetInstance();
         const PN = BS.PN || BS.PropertyName;
         const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1158,7 +1158,7 @@
                 else go.transform.localEulerAngles = new BS.Vector3(...euler);
             }
         }
-        const rig = window.__firerMoveRig1 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
+        const rig = window.__firerMoveRig2 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
 
         // --- Where the head and hands are, in the world ---
         // Empty objects on them, whose places Unity reports. The SDK drops attachments when the player
@@ -1299,7 +1299,12 @@
             // Where the panel's middle goes so that the clicked point is at `target`, once it has turned to
             // face the player from there.
             let centre = d.centre;
-            for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
+            // Right above or below the head (about the grab point's distance from the panel's middle, or nearer)
+            // the turn to face the player swings round, so the middle has no steady place: it keeps the last one
+            // across and only follows up and down.
+            const across = Math.hypot(target[0] - head.pos[0], target[2] - head.pos[2]);
+            if (across <= Math.hypot(d.grabOff[0], d.grabOff[2]) + 0.1) centre = [d.centre[0], target[1] - d.grabOff[1], d.centre[2]];
+            else for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
             const jobs = [];
             if (d.failed || Math.hypot(...sub(centre, d.centre)) >= 0.002) {
                 const local = d.bar.toLocal(centre);
@@ -1489,7 +1494,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, place: null, bar: null, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, seq: 0, edited: null, openResets: new Set(), ours: new Set() };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, rootEl: null, culled: true, place: null, bar: null, notice: '', noticeTimer: null, sent: [], obs: { data: null, seats: {}, key: null, seenAt: 0 }, localMoves: [], lostKinds: [], nextKind: null, seq: 0, edited: null, openResets: new Set(), openMoves: new Set(), ours: new Set() };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1557,6 +1562,8 @@
         const carriesReset = w => w.kind === 'reset' || [...w.contains].some(x => P.openResets.has(x));
         // A write of ours on its way that changes the board (a move, or a reset it carries).
         const boardPending = () => P.sent.some(w => isBoardKind(w.kind) || carriesReset(w));
+        // A write carrying a move of ours still on its way (one it was built on).
+        const carriesMove = (w, seen = new Set()) => [...w.contains].some(x => !seen.has(x) && P.openMoves.has(x)); // (also one whose own timer ran out)
         const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
@@ -1574,9 +1581,11 @@
             if (base) { contains.add(base.id); for (const id of base.contains) contains.add(id); }
             if (isBoardKind(kind) && kind !== 'reset' && opts.optimistic) for (const id of P.localMoves) contains.add(id);
             if (kind === 'reset') P.localMoves = []; // a reset replaces the board: earlier local moves aren't part of it
-            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats, P.edited), seq: ++P.seq };
+            // (data: the state it wrote, so a seat change made while it is on its way can be built on it)
+            const entry = { id: writeId, kind, contains, changes: seatChanges(data.seats, P.edited), seq: ++P.seq, data };
             P.edited = null;
             if (kind === 'reset') P.openResets.add(writeId);
+            else if (isBoardKind(kind)) P.openMoves.add(writeId);
             P.ours.add(writeId);
             if (P.ours.size > 100) P.ours.delete(P.ours.values().next().value);
             entry.kinds = [kind, ...P.sent.filter(w => contains.has(w.id)).map(w => w.kind)];
@@ -1600,7 +1609,7 @@
             P.sent.splice(k, 1);
             // A newer write of ours that contains this one decides for both (a reset in it stays pending till then).
             if (P.sent.some(w => w.contains.has(entry.id))) return;
-            for (const x of [entry.id, ...entry.contains]) P.openResets.delete(x);
+            for (const x of [entry.id, ...entry.contains]) { P.openResets.delete(x); P.openMoves.delete(x); }
             for (const kind of entry.kinds) if (!P.lostKinds.includes(kind)) P.lostKinds.push(kind);
             if (!P.sent.length) restoreObserved();
             else if (!opts.optimistic || !boardPending()) showLost();
@@ -1608,6 +1617,8 @@
         }
         // Goes back to the last observed state: its seats, its board (opts.onLost), and our write base.
         function restoreObserved() {
+            P.openResets.clear(); // (nothing of ours is on its way any more)
+            P.openMoves.clear();
             P.seats = { ...P.obs.seats };
             P.data = P.obs.data;
             P.localMoves = [];
@@ -1628,10 +1639,12 @@
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
             const seats = (data && data.seats) || {};
-            // A seat change is confirmed by the seats alone, unless its write carries a reset not yet seen.
-            for (const w of P.sent) if (!isBoardKind(w.kind) && !carriesReset(w) && keeps(w.changes, seats)) done.add(w.id);
+            // A seat change is confirmed by the seats alone, unless its write carries a move or reset not yet seen
+            // (it is then confirmed with that, or reported with it if lost).
+            for (const w of P.sent) if (!isBoardKind(w.kind) && !carriesReset(w) && !carriesMove(w, done) && keeps(w.changes, seats)) done.add(w.id);
             // A reset is confirmed only by this write or one built on it.
             const resetDone = [...done].map(x => P.openResets.delete(x)).some(Boolean);
+            for (const x of done) P.openMoves.delete(x);
             // An older seat change of ours still on its way isn't used once a newer one of ours for that side is
             // confirmed, nor once someone else has just changed that side (theirs is newer): other sides keep theirs.
             const newest = {};
@@ -1643,7 +1656,7 @@
                 for (const k of Object.keys(w.changes)) {
                     if ((newest[k] || 0) > w.seq || (theirs.includes(k) && !sameSeat(w.changes[k], seats[k]))) delete w.changes[k];
                 }
-                if (had && !Object.keys(w.changes).length && !isBoardKind(w.kind) && !carriesReset(w)) done.add(w.id); // nothing left of it
+                if (had && !Object.keys(w.changes).length && !isBoardKind(w.kind) && !carriesReset(w) && !carriesMove(w, done)) done.add(w.id); // nothing left of it
             }
             for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
             P.sent = P.sent.filter(w => !done.has(w.id));
@@ -1665,9 +1678,10 @@
         }
         function writeSeats(seats, kind = 'seats') {
             setSeats(seats);
-            // Built on the observed state, unless a move or reset of ours is still on its way (then on that, so
-            // this write carries it rather than undoing it).
-            const base = (boardPending() ? P.data : P.obs.data) || opts.getState();
+            // Built on the observed state, unless a move or reset of ours is still on its way: then on the latest
+            // such write (with its writeId, so this one contains it and carries it rather than undoing it).
+            const carrier = [...P.sent].reverse().find(w => isBoardKind(w.kind) || carriesReset(w));
+            const base = (carrier ? carrier.data : P.obs.data) || opts.getState();
             const data = stamp({ ...base, seats }, kind);
             scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
             update();
