@@ -205,8 +205,9 @@
             this.board = state.board;
             this.currentPlayer = state.currentPlayer;
             this.winner = state.winner;
+            this.winningCells = [];
             if (this.winner) {
-                this.checkWin(); // Recalculate winningCells for display
+                this.checkWin(); // Recalculate winningCells for display (none for a draw)
                 this.gameOver = true;
             } else {
                 this.winningCells = [];
@@ -560,10 +561,11 @@
 
         const nextState = state.game.simulatePlay(row, col);
         if (nextState) {
+            // (the cooldown first: mayMove may take an idle seat, which only the move itself should write)
+            if (turnOnCooldown(state.game.currentPlayer)) return;
             if (!panel.mayMove(state.game.currentPlayer)) return;
             console.log("TicTacToe: Locking Input & Sending Move...");
             state.isSyncing = true; state.syncingSince = steadyNow();
-            if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
             syncState(stampMove(nextState, state.game.currentPlayer));
         }
     }
