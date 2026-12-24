@@ -42,9 +42,9 @@
     const parseVector3 = (str, defaultVal) => {
         if (!str) return defaultVal;
         const s = str.trim();
-        if (s.includes(' ')) {
-            const parts = s.split(' ').map(Number);
-            if (parts.length >= 3) return [parts[0], parts[1], parts[2]];
+        if (/\s/.test(s)) {
+            const parts = s.split(/\s+/).map(Number); // (any run of spaces between the numbers)
+            if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) return [parts[0], parts[1], parts[2]];
         }
         const num = parseFloat(s);
         if (!isNaN(num)) {
@@ -134,11 +134,11 @@
 
             for (const key of keys) {
                 const val = getFromURL(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
             for (const key of keys) {
                 const val = getFromScriptTag(key);
-                if (val !== null) return val;
+                if (val !== null && val.trim() !== '') return val.trim(); // (an empty setting keeps the default)
             }
 
             return defaultValue;
@@ -344,6 +344,9 @@
                         (b[1][1] === 0 ? [1, 1] : null) ||
                         pick(moves.filter(([r, c]) => r !== 1 && c !== 1)) || pick(moves);
                 }
+                // Empty board: every square draws with best play, so skip the full search (half a
+                // million positions) and open in the centre or a corner, the strongest openings.
+                if (moves.length === 9) return pick([[1, 1], [0, 0], [0, 2], [2, 0], [2, 2]]);
                 let best = -Infinity, bestMoves = [];
                 for (const [r, c] of moves) {
                     b[r][c] = side;
@@ -801,7 +804,8 @@
             await piece.AddComponent(new BS.BanterGLTF(url, false, false, false, false, false, false));
             
             const shader = config.lighting === 'lit' ? "Standard" : "Unlit/Diffuse";
-            const colorHex = (player === 1) ? COLORS.player1 : COLORS.player2;
+            // (the winning pieces' model, 'highlight', is green, as in Gomoku)
+            const colorHex = player === 'highlight' ? COLORS.winHighlight : (player === 1) ? COLORS.player1 : COLORS.player2;
              // Add material for tinting/lighting
              await piece.AddComponent(new BS.BanterMaterial(shader, "", hexToVector4(colorHex), BS.MaterialSide.Front, false));
 
@@ -1001,7 +1005,7 @@
     let panel = null;
     // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
     // load within a few seconds, the panel is built without it.
-    const GUIDE_URL = 'https://toe.firer.at/';
+    const GUIDE_URL = 'https://tic-tac-toe.firer.at/';
     const GAME_INFO_SRC = 'https://firer.at/donate/game-info.js';
     let gameInfoPromise = null;
     const loadGameInfo = () => {
@@ -1123,7 +1127,7 @@
     // What every game in the world shares for this: where the head and hands are, the invisible screen,
     // and the one drag there can be at a time.
     function moveRig() {
-        if (window.__firerMoveRig2) return window.__firerMoveRig2;
+        if (window.__firerMoveRig3) return window.__firerMoveRig3;
         const scene = BS.BanterScene.GetInstance();
         const PN = BS.PN || BS.PropertyName;
         const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1160,7 +1164,7 @@
                 else go.transform.localEulerAngles = new BS.Vector3(...euler);
             }
         }
-        const rig = window.__firerMoveRig2 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
+        const rig = window.__firerMoveRig3 = { vr: null, drag: null, endedAt: 0, start, end, v3, qRotate, qInv, qEuler, setLocal };
 
         // --- Where the head and hands are, in the world ---
         // Empty objects on them, whose places Unity reports. The SDK drops attachments when the player
@@ -1174,7 +1178,7 @@
         });
         function dropMarkers() {
             gen++;
-            if (rig.drag && rig.drag.hand) end();
+            if (rig.drag) end(); // any drag, the desktop one too: its timer stops and its screen goes out of sight
             for (const go of markers) { try { go.Destroy(); } catch (e) { } }
             markers = [];
             for (const k of Object.keys(poses)) delete poses[k];
@@ -1270,7 +1274,7 @@
             const x = e && Number(e.clientX);
             const px = e && e.clientX != null && Number.isFinite(x) ? Math.max(0, Math.min(MOVE_BAR.width, x)) : MOVE_BAR.width / 2;
             d.grabOff = [(px - MOVE_BAR.width / 2) * bar.metresPerPx, -bar.dropM, 0];
-            const grab = add(centre, qRotate(facing(centre, head.pos), d.grabOff));
+            const grab = add(centre, d.bar.offset(facing(centre, head.pos), d.grabOff));
             d.hand = rig.vr ? pickHand(grab, d.trigger, d.at) : null;
             if (d.hand) {
                 const h = poses[d.hand];
@@ -1305,8 +1309,9 @@
             // the turn to face the player swings round, so the middle has no steady place: it keeps the last one
             // across and only follows up and down.
             const across = Math.hypot(target[0] - head.pos[0], target[2] - head.pos[2]);
-            if (across <= Math.hypot(d.grabOff[0], d.grabOff[2]) + 0.1) centre = [d.centre[0], target[1] - d.grabOff[1], d.centre[2]];
-            else for (let i = 0; i < 6; i++) centre = sub(target, qRotate(facing(centre, head.pos), d.grabOff));
+            const off = d.bar.offset(facing(d.centre, head.pos), d.grabOff);
+            if (across <= Math.hypot(off[0], off[2]) + 0.1) centre = [d.centre[0], target[1] - off[1], d.centre[2]];
+            else for (let i = 0; i < 6; i++) centre = sub(target, d.bar.offset(facing(centre, head.pos), d.grabOff));
             const jobs = [];
             if (d.failed || Math.hypot(...sub(centre, d.centre)) >= 0.002) {
                 const local = d.bar.toLocal(centre);
@@ -1411,29 +1416,39 @@
         const boardPos = rig.v3(config.boardPosition), boardQ = rig.qEuler(rig.v3(config.boardRotation));
         const boardScale = rig.v3(config.boardScale).map(n => n || 1);
         const drop = (panelHeight + MOVE_BAR.height) / 200 + MOVE_BAR.gap / 100; // a UI is 100 pixels per metre at scale 1
-        const obj = await new BS.GameObject({
-            name: title + '_MoveBar',
-            parent: mover,
-            localPosition: new BS.Vector3(0, -drop, 0),
-            localEulerAngles: new BS.Vector3(0, 0, 0),
-            localScale: new BS.Vector3(1, 1, 1)
-        }).Async();
-        const ui = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(MOVE_BAR.width, MOVE_BAR.height), false));
-        if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
-        const rootEl = ui.CreateVisualElement();
-        await rootEl.Async();
-        const clear = { backgroundColor: 'rgba(0, 0, 0, 0)' };
-        // A grey pill. The bar around it is clear, but still there to point at, so it's easy to hit.
-        rootEl.SetStyles({ ...clear, display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' });
-        if (rootEl.parent && rootEl.parent.SetStyles) rootEl.parent.SetStyles(clear);
-        const grip = ui.CreateVisualElement(rootEl);
-        await grip.Async();
-        grip.SetStyles({ width: '230px', height: '14px', borderRadius: '7px', backgroundColor: MOVE_BAR.idle });
+        let obj = null, rootEl = null, grip = null;
+        try {
+            obj = await new BS.GameObject({
+                name: title + '_MoveBar',
+                parent: mover,
+                localPosition: new BS.Vector3(0, -drop, 0),
+                localEulerAngles: new BS.Vector3(0, 0, 0),
+                localScale: new BS.Vector3(1, 1, 1)
+            }).Async();
+            const ui = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(MOVE_BAR.width, MOVE_BAR.height), false));
+            if (typeof ui.SetBackgroundColor === 'function') ui.SetBackgroundColor(new BS.Vector4(0, 0, 0, 0));
+            rootEl = ui.CreateVisualElement();
+            await rootEl.Async();
+            const clear = { backgroundColor: 'rgba(0, 0, 0, 0)' };
+            // A grey pill. The bar around it is clear, but still there to point at, so it's easy to hit.
+            rootEl.SetStyles({ ...clear, display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%' });
+            if (rootEl.parent && rootEl.parent.SetStyles) rootEl.parent.SetStyles(clear);
+            grip = ui.CreateVisualElement(rootEl);
+            await grip.Async();
+            grip.SetStyles({ width: '230px', height: '14px', borderRadius: '7px', backgroundColor: MOVE_BAR.idle });
+        } catch (err) {
+            // What was made of it goes (its elements first, as for the panel), so a failed bar leaves nothing behind.
+            for (const x of [grip, rootEl, obj]) { if (x) { try { x.Destroy(); } catch (e) { } } }
+            throw err;
+        }
         let hover = false;
         const bar = {
             mover, place,
-            metresPerPx: Math.abs(scale[0] * boardScale[0]) / 100,
-            dropM: drop * Math.abs(scale[1] * boardScale[1]),
+            // In the panel's own metres (its scale only): offset() then turns them and applies the board's scale,
+            // in that order, as Unity shows the panel (it turns before the board's scale is applied).
+            metresPerPx: Math.abs(scale[0]) / 100,
+            dropM: drop * Math.abs(scale[1]),
+            offset: (q, u) => rig.qRotate(boardQ, rig.qRotate(rig.qInv(boardQ), rig.qRotate(q, u)).map((v, i) => v * boardScale[i])),
             toWorld: p => rig.qRotate(boardQ, p.map((v, i) => v * boardScale[i])).map((v, i) => v + boardPos[i]),
             toLocal: p => rig.qRotate(rig.qInv(boardQ), p.map((v, i) => v - boardPos[i])).map((v, i) => v / boardScale[i]),
             // Green while the panel is held, lighter under the pointer, else grey.
@@ -1500,8 +1515,10 @@
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
+            // Names can hold formatting tags (<color=...>): show the plain name
+            const cleanName = n => String(n === undefined || n === null ? '' : n).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim() || 'Player';
             const u = scene.localUser;
-            return u && u.uid !== undefined ? { uid: String(u.uid), name: u.name || 'Player' } : null;
+            return u && u.uid !== undefined ? { uid: String(u.uid), name: cleanName(u.name) } : null;
         };
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
@@ -1563,9 +1580,10 @@
         // A reset of ours not yet seen, carried by this write (its own, or one it was built on whose timer ran out).
         const carriesReset = w => w.kind === 'reset' || [...w.contains].some(x => P.openResets.has(x));
         // A write of ours on its way that changes the board (a move, or a reset it carries).
-        const boardPending = () => P.sent.some(w => isBoardKind(w.kind) || carriesReset(w));
         // A write carrying a move of ours still on its way (one it was built on).
         const carriesMove = (w, seen = new Set()) => [...w.contains].some(x => !seen.has(x) && P.openMoves.has(x)); // (also one whose own timer ran out)
+        // (also a move that only a newer write of ours still carries, its own timer having run out)
+        const boardPending = () => P.sent.some(w => isBoardKind(w.kind) || carriesReset(w) || carriesMove(w));
         const keeps = (changes, seats) => Object.keys(changes).every(k => sameSeat(changes[k], (seats || {})[k]));
         // Adds the seats to an outgoing game state. Call for every state the game writes.
         function stamp(data, kind = 'move') {
@@ -1640,6 +1658,8 @@
             const id = data && data.writeId;
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
+            // A move or reset of ours whose own timer ran out, still carried by a newer write: seen now, so settled.
+            if (id && !hit && (P.openMoves.has(id) || P.openResets.has(id))) done.add(id);
             const seats = (data && data.seats) || {};
             // A seat change is confirmed by the seats alone, unless its write carries a move or reset not yet seen
             // (it is then confirmed with that, or reported with it if lost).
@@ -1682,7 +1702,7 @@
             setSeats(seats);
             // Built on the observed state, unless a move or reset of ours is still on its way: then on the latest
             // such write (with its writeId, so this one contains it and carries it rather than undoing it).
-            const carrier = [...P.sent].reverse().find(w => isBoardKind(w.kind) || carriesReset(w));
+            const carrier = [...P.sent].reverse().find(w => isBoardKind(w.kind) || carriesReset(w) || carriesMove(w));
             const base = (carrier ? carrier.data : P.obs.data) || opts.getState();
             const data = stamp({ ...base, seats }, kind);
             scene.SetPublicSpaceProps({ [opts.key]: JSON.stringify(data) });
@@ -1765,6 +1785,8 @@
             }
         }
         function clickReset() {
+            // One reset at a time: a double press sends one (also on boards that reset before the write comes back).
+            if (resetPending() || (P.sent.length && P.sent[P.sent.length - 1].kind === 'reset')) return notice(opts.optimistic ? "Game reset" : "Resetting...");
             if (!mayReset()) return;
             P.nextKind = 'reset';
             opts.reset();
@@ -1988,8 +2010,19 @@
 
                 P.ui = { obj, status, seatBtns, mute, ai: aiBtn, notice: noticeLabel };
                 update();
-                try { P.bar = await addMoveBar({ title: opts.title, mover, place: P.place, scale: mul.map(n => base * n), panelHeight: 270 }); }
-                catch (e) { console.warn(opts.title + ": could not add the bar that moves the panel", e); }
+                // The panel works without its bar, so a bar that fails is tried again on its own (a few times, while
+                // this panel is still up) rather than failing the panel.
+                const addBar = async tries => {
+                    try {
+                        const bar = await addMoveBar({ title: opts.title, mover, place: P.place, scale: mul.map(n => base * n), panelHeight: 270 });
+                        if (!P.ui || P.ui.obj !== obj) { bar.remove(); return; } // the panel was deleted meanwhile
+                        P.bar = bar;
+                    } catch (e) {
+                        console.warn(opts.title + ": could not add the bar that moves the panel", e);
+                        if (tries > 1) setTimeout(() => { if (P.ui && P.ui.obj === obj && !P.bar) addBar(tries - 1); }, 10000);
+                    }
+                };
+                await addBar(3);
             })().catch(e => console.warn(opts.title + ": could not build the panel", e)).finally(() => {
                 P.building = null;
             });
